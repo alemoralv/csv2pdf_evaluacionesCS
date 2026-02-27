@@ -1,0 +1,17 @@
+# Input/output folders - contain personal/sensitive data
+input_*/
+output/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.Python
+*.egg-info/
+.eggs/
+
+# Sensitive data files (root-level legacy)
+evaluaciones.csv
+informacion.txt
+instrucciones.txt

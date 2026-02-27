@@ -6,13 +6,16 @@ Convierte un archivo Excel/CSV de evaluaciones + instrucciones.txt +
 informacion.txt en un documento LaTeX.
 
 Uso:
-    python txt2latex.py [carpeta_del_proyecto]
+    python txt2latex.py [carpeta_del_proyecto] [input_folder]
 
   - carpeta_del_proyecto  (default: directorio actual)
-      Debe contener:
-        - instrucciones.txt
-        - informacion.txt
-        - Un archivo .csv / .xlsx / .xls con los datos de evaluación
+      Contiene uno o más folders con formato input_<BOTNAME>.
+  - input_folder (opcional)
+      Si se omite, se usa el único input_* disponible.
+      Cada input debe contener:
+        - instrucciones_<BOTNAME>.txt
+        - informacion_<BOTNAME>.txt
+        - evaluaciones_<BOTNAME>.csv (o excel), generado por corrector.py
 
 Genera los archivos .tex y .pdf en la subcarpeta output/.
 """
@@ -28,6 +31,8 @@ import unicodedata
 from datetime import datetime
 
 import requests
+
+PREFERRED_DATA_FILES = ("evaluaciones.csv",)
 
 # ──────────────────────────────────────────────────────────────────────
 # 0. MAPEO DE COLUMNAS  (aliases → nombre interno)
@@ -52,6 +57,7 @@ COLUMN_ALIASES: dict[str, list[str]] = {
     "testMethodType": [
         "testing method", "test method", "testing_method",
         "test method type",
+        "testmethodtype",
         "método de prueba", "metodo de prueba",
     ],
     "passingScore": [
@@ -101,24 +107,48 @@ ALIAS_LOOKUP = _build_alias_lookup()
 
 
 def _resolve_header(raw_header: str) -> str | None:
-    """Devuelve el nombre interno o None si no se reconoce."""
-    return ALIAS_LOOKUP.get(_normalize_header(raw_header))
+    """Devuelve el nombre interno o None si no se reconoce.
+
+    También acepta variantes con sufijos numéricos (p. ej. result_1, result.1).
+    """
+    normalized = _normalize_header(raw_header)
+    resolved = ALIAS_LOOKUP.get(normalized)
+    if resolved:
+        return resolved
+
+    # Algunos exports duplican columnas con sufijo numérico.
+    without_index = re.sub(r"[\s._-]+\d+$", "", normalized).strip()
+    if without_index and without_index != normalized:
+        return ALIAS_LOOKUP.get(without_index)
+    return None
 
 
 # ──────────────────────────────────────────────────────────────────────
 # 1. LECTURA DEL EXCEL / CSV
 # ──────────────────────────────────────────────────────────────────────
 
-def _find_data_file(project_dir: str) -> str:
-    """Busca un único archivo .csv/.xlsx/.xls en el directorio."""
+def _find_data_file(input_dir: str, bot_name: str) -> str:
+    """Busca el archivo de evaluación dentro del folder de input."""
+    preferred_candidates = (
+        f"evaluaciones_{bot_name}.csv",
+        f"evaluaciones_{bot_name}.xlsx",
+        f"evaluaciones_{bot_name}.xls",
+    ) + PREFERRED_DATA_FILES
+
+    for preferred in preferred_candidates:
+        preferred_path = os.path.join(input_dir, preferred)
+        if os.path.isfile(preferred_path):
+            return preferred_path
+
     patterns = ["*.csv", "*.xlsx", "*.xls"]
     found: list[str] = []
     for pat in patterns:
-        found.extend(glob.glob(os.path.join(project_dir, pat)))
+        found.extend(glob.glob(os.path.join(input_dir, pat)))
+    found = sorted(found)
     if not found:
         raise FileNotFoundError(
             "No se encontró ningún archivo .csv / .xlsx / .xls en "
-            f"'{project_dir}'."
+            f"'{input_dir}'."
         )
     if len(found) > 1:
         print(f"[WARN] Se encontraron {len(found)} archivos de datos; "
@@ -194,9 +224,9 @@ def _read_excel(path: str) -> list[dict[str, str]]:
     return rows
 
 
-def read_data_file(project_dir: str) -> list[dict[str, str]]:
+def read_data_file(input_dir: str, bot_name: str) -> list[dict[str, str]]:
     """Auto-detecta formato y devuelve las filas normalizadas."""
-    path = _find_data_file(project_dir)
+    path = _find_data_file(input_dir, bot_name)
     ext = os.path.splitext(path)[1].lower()
     if ext == ".csv":
         return _read_csv(path)
@@ -210,10 +240,20 @@ def read_data_file(project_dir: str) -> list[dict[str, str]]:
 # 2. PARSEO DE informacion.txt  E  instrucciones.txt
 # ──────────────────────────────────────────────────────────────────────
 
-def parse_info(project_dir: str) -> dict:
-    """Lee informacion.txt e instrucciones.txt y devuelve un dict."""
-    info_path = os.path.join(project_dir, "informacion.txt")
-    instr_path = os.path.join(project_dir, "instrucciones.txt")
+def parse_info(input_dir: str, bot_name: str) -> dict:
+    """Lee informacion/instrucciones del input folder y devuelve un dict."""
+    info_path = os.path.join(input_dir, f"informacion_{bot_name}.txt")
+    instr_path = os.path.join(input_dir, f"instrucciones_{bot_name}.txt")
+
+    # Compatibilidad hacia atrás.
+    if not os.path.exists(info_path):
+        legacy_info_path = os.path.join(input_dir, "informacion.txt")
+        if os.path.exists(legacy_info_path):
+            info_path = legacy_info_path
+    if not os.path.exists(instr_path):
+        legacy_instr_path = os.path.join(input_dir, "instrucciones.txt")
+        if os.path.exists(legacy_instr_path):
+            instr_path = legacy_instr_path
 
     if not os.path.exists(info_path):
         raise FileNotFoundError(
@@ -240,6 +280,11 @@ def parse_info(project_dir: str) -> dict:
         "conocimiento_general": "",
         "orquestacion": "",
         "herramientas": "",
+        # ── Nuevos campos (QA manual) ──
+        "fase_prueba": "",
+        "criterios_aprobacion": "",
+        "pruebas": "",
+        "kpis": "",
     }
 
     aliases = {
@@ -251,6 +296,15 @@ def parse_info(project_dir: str) -> dict:
         "conocimiento general": "conocimiento_general",
         "orquestacion": "orquestacion",
         "herramientas": "herramientas",
+        # ── Nuevos aliases ──
+        "fase de prueba": "fase_prueba",
+        "fase": "fase_prueba",
+        "criterios de aprobacion": "criterios_aprobacion",
+        "criterios de aprovacion": "criterios_aprobacion",
+        "criterios": "criterios_aprobacion",
+        "pruebas": "pruebas",
+        "kpis": "kpis",
+        "kpi": "kpis",
     }
 
     for line in raw.splitlines():
@@ -293,15 +347,19 @@ def escape_latex(text: str) -> str:
         ("\u201d", "''"),
         ("\u2018", "`"),
         ("\u2019", "'"),
-        ("✅",     r"$\checkmark$"),
-        ("✔",      r"$\checkmark$"),
-        ("❌",     r"$\times$"),
-        ("✗",      r"$\times$"),
-        ("⚠",      r"$\triangle$"),
+        ("\"", "''"),
+        # Use pifont symbols to keep compatibility with local pdflatex setups.
+        ("✅",     r"\ding{51}"),
+        ("✔",      r"\ding{51}"),
+        ("❌",     r"\ding{55}"),
+        ("✗",      r"\ding{55}"),
+        ("⚠",      r"\ding{115}"),
         ("\ufffd", "?"),
     ]
     for old, new in replacements:
         text = text.replace(old, new)
+    # Remove unsupported supplementary-plane glyphs (mostly emoji) for pdflatex.
+    text = re.sub(r"[\U00010000-\U0010FFFF]", "", text)
     return text
 
 
@@ -312,6 +370,76 @@ def enabled_or_disabled(value: str) -> str:
                "activada", "activado", "on", "true", "1"):
         return "habilitada"
     return "deshabilitada"
+
+
+def _to_console_safe(text: str) -> str:
+    """Adapta texto a la codificación de la terminal para evitar UnicodeEncodeError."""
+    encoding = sys.stdout.encoding or "utf-8"
+    return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# 3b. GENERADORES LaTeX PARA NUEVAS SECCIONES (QA manual)
+# ──────────────────────────────────────────────────────────────────────
+
+def _comma_list_to_latex_items(raw: str) -> str:
+    r"""Convierte una cadena separada por comas en \item's LaTeX."""
+    items = [s.strip() for s in raw.split(",") if s.strip()]
+    if not items:
+        return r"\item ---"
+    return "\n".join(r"\item " + escape_latex(it) for it in items)
+
+
+def build_criterios_section(raw: str) -> str:
+    """Genera la subsección de Criterios de Aprobación."""
+    if not raw.strip():
+        return ""
+    items_tex = _comma_list_to_latex_items(raw)
+    return r"""
+\subsection{Criterios de Aprobación}
+
+Los siguientes criterios deben cumplirse para considerar esta fase de
+pruebas como formalmente aprobada:
+
+\begin{itemize}
+""" + items_tex + r"""
+\end{itemize}
+"""
+
+
+def build_pruebas_section(raw: str) -> str:
+    """Genera la sección de Pruebas Aplicadas."""
+    if not raw.strip():
+        return ""
+    items_tex = _comma_list_to_latex_items(raw)
+    return r"""
+\section{Pruebas Aplicadas}
+
+Además de las pruebas funcionales estándar, se ejecutaron (o se
+planificaron) las siguientes pruebas específicas para el agente:
+
+\begin{itemize}
+""" + items_tex + r"""
+\end{itemize}
+"""
+
+
+def build_kpis_section(raw: str) -> str:
+    """Genera la sección de KPIs de Calidad."""
+    if not raw.strip():
+        return ""
+    items_tex = _comma_list_to_latex_items(raw)
+    return r"""
+\section{KPIs de Calidad y Reporteo}
+
+Para dar visibilidad sobre la salud del testing, se definen los siguientes
+indicadores. Estos deben registrarse en Jira y reportarse al cierre de
+cada fase de pruebas.
+
+\begin{itemize}
+""" + items_tex + r"""
+\end{itemize}
+"""
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -428,6 +556,17 @@ def build_latex(info: dict, rows: list[dict[str, str]]) -> str:
     e_agente    = escape_latex(info["agente"])
     e_modelo    = escape_latex(info["modelo"])
 
+    # ── Fase de prueba (portada) ──
+    fase_raw = info.get("fase_prueba", "").strip()
+    if fase_raw:
+        e_fase = escape_latex(fase_raw)
+        fase_portada = (
+            r"{\Large\bfseries\textcolor{profublue}{Fase de prueba: "
+            + e_fase + r"}\par}"
+        )
+    else:
+        fase_portada = ""
+
     # Instrucciones (párrafos en footnotesize italic)
     e_instruc_raw = escape_latex(info["instrucciones"])
     e_instruc_raw = e_instruc_raw.replace("\n\n", "\x00BREAK\x00")
@@ -448,6 +587,11 @@ def build_latex(info: dict, rows: list[dict[str, str]]) -> str:
 
     busq_web  = enabled_or_disabled(info["busqueda_web"])
     conoc_gen = enabled_or_disabled(info["conocimiento_general"])
+
+    # ── Nuevas secciones QA ──
+    criterios_tex = build_criterios_section(info.get("criterios_aprobacion", ""))
+    pruebas_tex   = build_pruebas_section(info.get("pruebas", ""))
+    kpis_tex      = build_kpis_section(info.get("kpis", ""))
 
     conv_tex  = format_conversation_block(rows)
 
@@ -538,6 +682,8 @@ def build_latex(info: dict, rows: list[dict[str, str]]) -> str:
     \vspace{1.2cm}
     {\fontsize{28}{34}\selectfont\bfseries\textcolor{profublue}{Evaluación del Agente:}\par}
     {\fontsize{28}{34}\selectfont\bfseries\textcolor{profublue}{""" + e_agente + r"""}\par}
+    \vspace{0.6cm}
+    """ + fase_portada + r"""
     \vspace{0.8cm}
     {\color{profugold}\rule{0.4\textwidth}{2pt}\par}
     \vspace{2cm}
@@ -588,6 +734,12 @@ Herramientas        & """ + (e_herr if e_herr else "---") + r""" \\
 \end{tabularx}
 \end{center}
 
+""" + criterios_tex + r"""
+
+""" + pruebas_tex + r"""
+
+""" + kpis_tex + r"""
+
 %% ═══════════════ CONVERSACIÓN DE PRUEBA ═══════════════
 \newpage
 \section{Conversación de prueba}
@@ -615,6 +767,41 @@ los resultados de la evaluación automatizada cuando estén disponibles.
 # ──────────────────────────────────────────────────────────────────────
 
 YTOTECH_URL = "https://latex.ytotech.com/builds/sync"
+
+
+def resolve_input_folder(project_dir: str, input_folder_arg: str | None) -> tuple[str, str]:
+    if input_folder_arg:
+        candidate = (
+            input_folder_arg
+            if os.path.isabs(input_folder_arg)
+            else os.path.join(project_dir, input_folder_arg)
+        )
+        if not os.path.isdir(candidate):
+            raise FileNotFoundError(f"No existe el input folder: {candidate}")
+        input_dir = os.path.abspath(candidate)
+    else:
+        candidates = sorted(
+            d for d in os.listdir(project_dir)
+            if d.startswith("input_") and os.path.isdir(os.path.join(project_dir, d))
+        )
+        if not candidates:
+            raise FileNotFoundError(
+                "No se encontró ningún input folder con formato 'input_<BOTNAME>'."
+            )
+        if len(candidates) > 1:
+            raise RuntimeError(
+                "Se detectaron varios input folders. Especifica uno por argumento.\n"
+                f"Detectados: {', '.join(candidates)}"
+            )
+        input_dir = os.path.abspath(os.path.join(project_dir, candidates[0]))
+
+    folder_name = os.path.basename(os.path.normpath(input_dir))
+    if not folder_name.startswith("input_") or len(folder_name) <= len("input_"):
+        raise RuntimeError(
+            f"Nombre de input inválido: '{folder_name}'. Usa formato input_<BOTNAME>."
+        )
+    bot_name = folder_name[len("input_"):]
+    return input_dir, bot_name
 
 
 def _sanitize_filename(name: str) -> str:
@@ -669,6 +856,8 @@ def compile_locally(tex_path: str, output_dir: str) -> str:
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=180,
         check=False,
     )
@@ -676,7 +865,7 @@ def compile_locally(tex_path: str, output_dir: str) -> str:
         output_dir, f"{os.path.splitext(os.path.basename(tex_path))[0]}.pdf"
     )
     if proc.returncode != 0 or not os.path.exists(pdf_path):
-        snippet = (proc.stdout + "\n" + proc.stderr)[-1000:]
+        snippet = ((proc.stdout or "") + "\n" + (proc.stderr or ""))[-1000:]
         raise RuntimeError(f"pdflatex falló. Salida reciente:\n{snippet}")
     return pdf_path
 
@@ -690,13 +879,18 @@ def main():
         project_dir = sys.argv[1]
     else:
         project_dir = "."
+    project_dir = os.path.abspath(project_dir)
+
+    input_folder_arg = sys.argv[2] if len(sys.argv) >= 3 else None
+    input_dir, bot_name = resolve_input_folder(project_dir, input_folder_arg)
 
     # Leer metadatos e instrucciones
-    info = parse_info(project_dir)
+    info = parse_info(input_dir, bot_name)
 
     # Leer datos de evaluación del Excel / CSV
-    rows = read_data_file(project_dir)
+    rows = read_data_file(input_dir, bot_name)
     print(f"[OK] Se leyeron {len(rows)} filas de evaluación.")
+    print(f"[OK] Input folder en uso: {input_dir}")
 
     # Generar LaTeX
     tex = build_latex(info, rows)
@@ -730,7 +924,7 @@ def main():
             local_pdf = compile_locally(tex_path, output_dir)
             print(f"[OK] PDF generado localmente: {local_pdf}")
         except Exception as local_e:
-            print(f"[WARN] Tampoco se pudo compilar localmente: {local_e}")
+            print(_to_console_safe(f"[WARN] Tampoco se pudo compilar localmente: {local_e}"))
             print("       El archivo .tex está disponible para compilación manual.")
 
     print(f"  Evaluador : {info['evaluador']}")
